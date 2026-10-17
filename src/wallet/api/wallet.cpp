@@ -206,7 +206,7 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
                      << ", burnt: " << print_money(burnt)
                      << ", raw_output_value: " << print_money(amount)
                      << ", idx: " << subaddr_index);
-            m_listener->moneyReceived(tx_hash, amount - burnt, cryptonote::is_coinbase(tx));
+            m_listener->moneyReceived(tx_hash, amount - burnt, tx.is_coinbase());
             m_listener->updated();
     }
 
@@ -800,7 +800,6 @@ bool WalletImpl::recover(const std::string &path, const std::string &password, c
     try {
         m_wallet->set_seed_language(old_language);
         m_wallet->generate(path, password, recovery_key, true, false);
-        m_password = password;
 
     } catch (const std::exception &e) {
         setStatusCritical(e.what());
