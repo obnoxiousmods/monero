@@ -142,6 +142,7 @@ namespace net_utils
 			std::string m_chunked_cache;
 			bool m_auto_connect;
 			critical_section m_lock;
+			std::atomic<bool> m_reconnect{true};
 
 		public:
 			explicit http_simple_client_template()
@@ -206,6 +207,12 @@ namespace net_utils
 				return m_net_client.shutdown(); // no m_lock; interrupts an invoke blocked while holding it
 			}
 			//---------------------------------------------------------------------------
+			bool cancel_read() override
+			{
+				m_reconnect = false;
+				return m_net_client.cancel_read();
+			}
+			//---------------------------------------------------------------------------
 			bool is_connected(bool *ssl = NULL) override
 			{
 				CRITICAL_REGION_LOCAL(m_lock);
@@ -237,6 +244,12 @@ namespace net_utils
 				CRITICAL_REGION_LOCAL(m_lock);
 				if(!is_connected())
 				{
+					if (!m_reconnect)
+					{
+						MDEBUG("Read cancelled, not reconnecting");
+						return false;
+					}
+
 					if (!m_auto_connect)
 					{
 						MWARNING("Auto connect attempt to " << m_host_buff << ":" << m_port << " disabled");

@@ -1118,7 +1118,11 @@ private:
       const std::string &proxy = "");
     bool set_proxy(const std::string &address);
 
-    void stop() { m_run.store(false, std::memory_order_relaxed); m_message_store.stop(); }
+    void stop() {
+        m_run.store(false, std::memory_order_relaxed);
+        m_message_store.stop();
+        m_http_client->cancel_read();
+    }
     // teardown-only: a permanent stop that also aborts an in-flight daemon request
     void shutdown() { m_stopped.store(true, std::memory_order_relaxed); stop(); m_http_client->shutdown(); }
 

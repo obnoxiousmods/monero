@@ -123,6 +123,7 @@ namespace net_utils
 				m_wake_writer(-1),
 #endif
 				m_aborted(false),
+				m_cancel_read(false),
 				m_bytes_sent(0),
 				m_bytes_received(0)
 		{
@@ -590,6 +591,13 @@ namespace net_utils
 					}
 				}
 
+				if (m_cancel_read)
+				{
+					LOG_ERROR("Cancelling read, returning false");
+					m_connected = false;
+					return false;
+				}
+
 				if (ec)
 				{
 					m_connected = false;
@@ -722,6 +730,13 @@ namespace net_utils
 			return false;
 		}
 		
+		bool cancel_read()
+		{
+			MDEBUG("Cancelling read");
+			m_cancel_read = true;
+			return true;
+		}
+
 		bool shutdown()
 		{
 			// callable from any thread, on POSIX even a signal handler: only atomics and a self-pipe
@@ -903,6 +918,7 @@ namespace net_utils
 #endif
 		// sticky: set once by shutdown(), never cleared; the client is being torn down
 		std::atomic<bool> m_aborted;
+		std::atomic<bool> m_cancel_read;
 		std::atomic<uint64_t> m_bytes_sent;
 		std::atomic<uint64_t> m_bytes_received;
 	};
