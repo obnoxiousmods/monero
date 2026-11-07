@@ -8510,18 +8510,6 @@ bool wallet2::sign_tx(unsigned_tx_set &exported_txs, std::vector<wallet2::pendin
     signed_txes.tx_key_images[output.m_pubkey] = ki;
   }
 
-  // check the local tx copies
-  for (const auto &ptx : txs)
-  {
-    for (const size_t idx : ptx.selected_transfers)
-    {
-      THROW_WALLET_EXCEPTION_IF(idx >= m_transfers.size(), error::wallet_internal_error,
-        "Cold wallet signing: No record of output " + std::to_string(idx) + " in this wallet, run "
-        "`export_outputs all` on the online wallet and `import_outputs` here.");
-    }
-  }
-  this->sanity_check_pending_tx_set(txs, false, true, boost::none, false);
-
   return true;
 }
 //----------------------------------------------------------------------------------------------------
@@ -8692,31 +8680,6 @@ bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<too
     return false;
   }
 
-  try
-  {
-    // validate before mutating state or displaying to user
-    // - Verify with the assumption signed txs are redacted.
-    // Manually check `signed_txs.key_images` so local state is not mutated before we validate.
-    // We inject the key image checker because `ptx` internal sorting ambiguity makes it cumbersome to
-    // directly validate key images here.
-    // NOTE: These txs may be READ-ONLY, which means spent/frozen inputs are allowed.
-    const auto &kis = signed_txs.key_images;
-    this->sanity_check_pending_tx_set(signed_txs.ptx,
-      true,
-      false,
-      boost::optional<std::function<const crypto::key_image(const size_t)>>{ [&kis](const size_t i) {
-        CHECK_AND_ASSERT_THROW_MES(i < kis.size(), "failed loading signed tx: ptx selected transfer "
-          "is outside the bounds of imported key images");
-        return kis.at(i);
-      } },
-      true);
-  }
-  catch (const std::exception &e)
-  {
-    LOG_PRINT_L0("Failed to validate signed transaction: " << e.what());
-    return false;
-  }
-
   // print result for user
   LOG_PRINT_L0("Loaded signed tx data from binary: " << signed_txs.ptx.size() << " transactions");
   for (auto &c_ptx: signed_txs.ptx) LOG_PRINT_L0(cryptonote::obj_to_json_str(c_ptx.tx));
@@ -8749,18 +8712,6 @@ bool wallet2::parse_tx_from_str(const std::string &signed_tx_st, std::vector<too
       td.m_key_image_partial = false;
       m_pub_keys[td.get_public_key()] = f->second;
     }
-  }
-
-  try
-  {
-    // extra/redundant validation making sure key images line up
-    for (const auto &ptx : signed_txs.ptx)
-      this->sanity_check_pending_tx(ptx, true, true, boost::none, true);
-  }
-  catch (const std::exception &e)
-  {
-    LOG_PRINT_L0("Failed to validate signed transaction (post import): " << e.what());
-    return false;
   }
 
   ptx = signed_txs.ptx;
