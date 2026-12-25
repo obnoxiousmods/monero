@@ -81,6 +81,17 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// The WinRT Bluetooth LE APIs used here exist only on Windows 10, and the
+// headers hide what they need (e.g. IBufferByteAccess in robuffer.h) unless the
+// target is at least Windows 8. Monero builds the rest of the code for an older
+// minimum, so raise it for this translation unit only - on older Windows this
+// backend simply fails to activate and Bluetooth is reported as unavailable.
+#undef WINVER
+#undef _WIN32_WINNT
+#undef NTDDI_VERSION
+#define WINVER 0x0A00
+#define _WIN32_WINNT 0x0A00
+#define NTDDI_VERSION 0x0A000000
 #include <windows.h>
 
 // mingw-w64 14's windows.foundation.h declares IReference<BYTE> and
