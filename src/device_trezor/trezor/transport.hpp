@@ -200,6 +200,23 @@ namespace trezor {
     /** Forwarded to the active protocol; see Protocol::has_own_sessions. */
     virtual bool protocol_has_own_sessions() const { return false; };
 
+    /**
+     * Whether the physical link is usable right now.
+     *
+     * Distinct from "a transport object exists": a Bluetooth device drops the
+     * connection when left idle and a USB device can be unplugged, and neither
+     * announces it. A transport that reports success because it once succeeded
+     * leaves everything above it convinced the device is present, so operations
+     * are attempted against a link that is not there and no recovery is ever
+     * triggered.
+     *
+     * Implementations must answer from current state, not from a flag set at
+     * connect time, and must be cheap enough to call before every exchange.
+     * The default is for transports whose liveness cannot be observed
+     * separately from using them.
+     */
+    virtual bool alive() const { return true; };
+
   protected:
     long m_open_counter;
 
@@ -327,6 +344,7 @@ namespace trezor {
 
     void reset_protocol_session() override { if (m_proto) m_proto->reset_session(); };
     bool protocol_has_own_sessions() const override { return m_proto && m_proto->has_own_sessions(); };
+    bool alive() const override;
 
     std::ostream& dump(std::ostream& o) const override;
 

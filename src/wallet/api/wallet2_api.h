@@ -317,6 +317,13 @@ struct WalletListener
     virtual void onDeviceProgress(const DeviceProgress & event) { (void)event; };
 
     /**
+     * @brief A user-facing description of what the hardware wallet is doing or
+     * waiting for, e.g. "Confirm the code on your Trezor". May be called from
+     * any thread, often while the wallet is being opened.
+     */
+    virtual void onDeviceStatus(const std::string &message) { (void)message; };
+
+    /**
      * @brief If the listener is created before the wallet this enables to set created wallet object
      */
     virtual void onSetWallet(Wallet * wallet) { (void)wallet; };

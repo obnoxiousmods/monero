@@ -207,6 +207,13 @@ void write_message(Transport &transport, const Message &msg) {
 }
 
 Message read_message(Transport &transport, size_t max_retries) {
+  Message out;
+  read_message_timeout(transport, 0, out, max_retries);
+  return out;
+}
+
+bool read_message_timeout(Transport &transport, unsigned first_packet_timeout_ms, Message &out,
+                          size_t max_retries) {
   const size_t packet_size = transport.packet_size();
   std::vector<uint8_t> packet(packet_size);
 
@@ -219,7 +226,15 @@ Message read_message(Transport &transport, size_t max_retries) {
     bytes acc;
 
     while (!have_init) {
-      const size_t nread = transport.read_chunk(packet.data(), packet_size);
+      size_t nread;
+      if (first_packet_timeout_ms != 0 && attempt == 0 && acc.empty()) {
+        // Only the wait for the reply to start is bounded; once the device has
+        // begun answering, the rest of the payload follows immediately.
+        nread = transport.read_chunk_timeout(packet.data(), packet_size, first_packet_timeout_ms);
+        if (nread == 0) return false;
+      } else {
+        nread = transport.read_chunk(packet.data(), packet_size);
+      }
       CHECK_AND_ASSERT_THROW_MES(nread == packet_size,
                                  "THP: short read on the data transfer layer");
       if (ctrl::is_continuation(packet[0])) {
@@ -256,7 +271,8 @@ Message read_message(Transport &transport, size_t max_retries) {
 
     acc.resize(data_length);
     try {
-      return Message::parse(ctrl_byte, cid, acc);
+      out = Message::parse(ctrl_byte, cid, acc);
+      return true;
     } catch (const std::exception &e) {
       MWARNING("THP: discarding message with invalid checksum: " << e.what());
     }

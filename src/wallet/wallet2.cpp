@@ -1210,6 +1210,12 @@ boost::optional<epee::wipeable_string> wallet_device_callback::on_pairing_code_r
   return boost::none;
 }
 
+void wallet_device_callback::on_status(const std::string &message)
+{
+  if (wallet)
+    wallet->on_device_status(message);
+}
+
 void wallet_device_callback::on_progress(const hw::device_progress& event)
 {
   if (wallet)
@@ -16617,6 +16623,12 @@ boost::optional<epee::wipeable_string> wallet2::on_device_pairing_code_request()
   return boost::none;
 }
 //----------------------------------------------------------------------------------------------------
+void wallet2::on_device_status(const std::string &message)
+{
+  if (nullptr != m_callback)
+    m_callback->on_device_status(message);
+}
+
 void wallet2::on_device_progress(const hw::device_progress& event)
 {
   if (nullptr != m_callback)

@@ -163,6 +163,14 @@ void write_message(Transport &transport, const Message &msg);
  */
 Message read_message(Transport &transport, size_t max_retries = 10);
 
+/**
+ * As read_message(), but gives up and returns false if the first packet does
+ * not arrive within  (0 = wait forever). Use it where
+ * silence is a real possibility, such as a device that ignores a broadcast.
+ */
+bool read_message_timeout(Transport &transport, unsigned first_packet_timeout_ms, Message &out,
+                          size_t max_retries = 10);
+
 } // namespace thp
 } // namespace trezor
 } // namespace hw

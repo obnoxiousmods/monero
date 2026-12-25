@@ -27,6 +27,7 @@
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "protocol_thp.hpp"
+#include "status.hpp"
 #include "messages_map.hpp"
 #include "exceptions.hpp"
 #include "misc_log_ex.h"
@@ -289,6 +290,20 @@ void ProtocolThp::throw_transport_error(uint8_t code) {
         "device, then try again");
   }
 
+  if (code == static_cast<uint8_t>(TransportError::UNALLOCATED_CHANNEL)) {
+    // A device that locks or sleeps part-way through an exchange forgets the
+    // channel, so an established channel reports UNALLOCATED_CHANNEL rather
+    // than DEVICE_LOCKED - that code only comes from the handshake. Say what
+    // the user has to do about it; the channel has just been reset, so the
+    // next operation re-handshakes with the stored pairing credential and no
+    // re-pairing is needed.
+    throw exc::CommunicationException(
+        "THP: the Trezor closed the connection, which normally means it locked "
+        "or went to sleep. Unlock it and try again - a transaction that was "
+        "part-way through has to be started over, as the device does not keep "
+        "signing state across a lock");
+  }
+
   throw exc::CommunicationException(std::string("THP: transport error ") +
                                     transport_error_to_string(code));
 }
@@ -393,12 +408,27 @@ Message ProtocolThp::read_message(Transport &transport, bool allow_broadcast) {
 // --- channel allocation ----------------------------------------------------
 
 void ProtocolThp::allocate_channel(Transport &transport) {
+  report_status("Connected to your Trezor. Starting a secure session...\n\n"
+                "Keep the Trezor unlocked and on its home screen.");
   for (int attempt = 0; attempt < 3; ++attempt) {
     const bytes nonce = random_bytes(8);
     thp::write_message(transport,
                        Message::broadcast(ctrl::CHANNEL_ALLOCATION_REQ, nonce));
 
-    const Message resp = thp::read_message(transport);
+    // Bounded: a device that is still busy with a previous host (an unanswered
+    // prompt left behind by a wallet that was closed or crashed) can ignore the
+    // broadcast entirely, and an unbounded read then hangs the wallet forever
+    // with nothing on screen to explain why.
+    static constexpr unsigned ALLOCATION_TIMEOUT_MS = 5000;
+    Message resp;
+    if (!thp::read_message_timeout(transport, ALLOCATION_TIMEOUT_MS, resp)) {
+      MWARNING("THP: no answer to channel allocation (attempt " << (attempt + 1) << " of 3)");
+      report_status("The Trezor is not answering (try " + std::to_string(attempt + 1) + " of 3).\n\n"
+                    "- If it shows a \"paired\", \"done\" or \"continue\" screen, tap through to its home screen.\n"
+                    "- Unlock it if it is locked.\n"
+                    "- Close other apps that may be connected to it (Trezor Suite on your phone or PC).");
+      continue;
+    }
     if (!resp.is_channel_allocation_response()) {
       MWARNING("THP: unexpected response to channel allocation");
       continue;
@@ -426,7 +456,9 @@ void ProtocolThp::allocate_channel(Transport &transport) {
                                     << "." << props.protocol_version_minor() << ")");
     return;
   }
-  throw exc::CommunicationException("THP: channel allocation failed");
+  throw exc::CommunicationException(
+      "THP: the Trezor did not answer. It is probably still showing a prompt from an "
+      "earlier attempt - cancel it or restart the Trezor, then try again");
 }
 
 bool ProtocolThp::probe(Transport &transport) {
@@ -639,6 +671,11 @@ void ProtocolThp::handshake(Transport &transport) {
       throw exc::CommunicationException("THP: invalid Trezor pairing state");
   }
   MINFO("THP: handshake complete, device reports state " << static_cast<int>(state[0]));
+  if (m_pairing_state == PairingState::UNPAIRED) {
+    report_status("Your Trezor has not been paired with Feather yet.\n\n"
+                  "Follow the prompts on the Trezor. It will show a 6-digit code - "
+                  "Feather will ask you to type it in.");
+  }
 }
 
 // --- application layer -----------------------------------------------------
@@ -932,10 +969,16 @@ void ProtocolThp::create_session(Transport &transport) {
   if (++m_session_counter > 0xFF) m_session_counter = 1;
   m_session_id = static_cast<uint8_t>(m_session_counter);
 
+  report_status(m_passphrase_on_device
+                    ? "Opening your wallet.\n\nEnter your passphrase on the Trezor. "
+                      "If it asks whether to allow Feather to connect, confirm it."
+                    : "Opening your wallet.\n\nIf the Trezor asks whether to allow Feather "
+                      "to connect, confirm it on the device.");
   write_app(transport, m_session_id, wire_type::ThpCreateNewSession, serialize_proto(req));
   read_app_expect(transport, m_session_id, wire_type::Success, "creating a session");
   m_session_created = true;
   MDEBUG("THP: created session " << static_cast<int>(m_session_id));
+  report_status("Connected to your Trezor. Loading your wallet...");
 }
 
 // --- Protocol interface ----------------------------------------------------
@@ -968,10 +1011,17 @@ void ProtocolThp::session_end(Transport &transport) {
 }
 
 void ProtocolThp::write(Transport &transport, const google::protobuf::Message &req) {
-  CHECK_AND_ASSERT_THROW_MES(m_channel_open, "THP: channel is not open");
-  // reset_session() may have discarded the session; re-establish it lazily so
-  // callers do not have to know about THP's session model.
-  if (!m_session_created) create_session(transport);
+  // reset_session() may have discarded the session, and a transport error may
+  // have discarded the whole channel; re-establish either lazily so callers do
+  // not have to know about THP's session model. Re-handshaking costs no user
+  // interaction because the pairing credential is stored, and without it every
+  // operation after a device lock would fail until the wallet reconnected.
+  if (!m_channel_open) {
+    MWARNING("THP: channel was closed, re-establishing it");
+    session_begin(transport);
+  } else if (!m_session_created) {
+    create_session(transport);
+  }
   const auto wire = MessageMapper::get_message_wire_number(req);
   write_app(transport, m_session_id, static_cast<uint16_t>(wire), serialize_proto(req));
 }

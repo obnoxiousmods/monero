@@ -69,6 +69,7 @@
 // Monero and protobuf headers first: windows.h defines `interface`, `min` and
 // `max` as macros, which those headers do not survive.
 #include "transport_ble.hpp"
+#include "status.hpp"
 #include "exceptions.hpp"
 #include "misc_log_ex.h"
 
@@ -108,6 +109,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hw {
@@ -538,6 +540,9 @@ public:
       for (UINT32 i = 0; i < len; ++i) text += (char)raw[i];
       WindowsDeleteString(pin);
       MINFO("BLE: confirm this code on the Trezor: " << text);
+      report_status("Bluetooth pairing - step 1 of 2\n\n"
+                    "Your Trezor should now show the code:\n\n        " + text + "\n\n"
+                    "If it matches, confirm it on the Trezor.");
       std::lock_guard<std::mutex> lock(m_mutex);
       m_pin = text;
     }
@@ -610,6 +615,24 @@ using AdvHandlerIface =
                            wda::BluetoothLEAdvertisementReceivedEventArgs *>;
 
 /**
+ * Whether an advertised local name identifies a Trezor.
+ *
+ * Matching the service UUID alone is not enough. A peripheral chooses where to
+ * put a 128-bit UUID - advertisement or scan response - and is free to leave it
+ * out of both; the payload is only 31 bytes and one 128-bit UUID costs half of
+ * it. The Trezor names itself (for instance "trezor_7"), so a device that omits
+ * the UUID is still plainly identifiable, and refusing to see it means the
+ * connection is never even attempted. The standalone probe in ref/ has always
+ * matched the name as well, which is why it finds devices this backend misses.
+ */
+bool name_is_trezor(const std::string &name) {
+  std::string lower(name);
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return lower.find("trezor") != std::string::npos;
+}
+
+/**
  * Collects advertisements that carry the Trezor service UUID.
  *
  * A peripheral often splits its payload between the advertisement and the scan
@@ -670,9 +693,12 @@ public:
       std::lock_guard<std::mutex> lock(m_mutex);
       Entry &e = m_seen[addr];
       const bool was_trezor = e.is_trezor;
-      e.is_trezor = e.is_trezor || is_trezor;
       if (!name.empty()) e.name = name;
       if (address_type != 2) e.addr_type = address_type;
+      // Evaluated against the merged entry rather than this one report: the
+      // UUID and the name routinely arrive in different reports, and which one
+      // lands first is not ours to predict.
+      e.is_trezor = e.is_trezor || is_trezor || name_is_trezor(e.name);
       now_matches = e.is_trezor && !was_trezor;
     }
     // Wake enumerate() as soon as the first Trezor shows up, so discovery
@@ -834,6 +860,15 @@ public:
       }
     }
     const unsigned scan_ms = active ? ACTIVE_SCAN_TIMEOUT_MS : SCAN_TIMEOUT_MS;
+    if (active) {
+      report_status("Looking for your Trezor over Bluetooth...\n\n"
+                    "1. Turn the Trezor on and unlock it.\n"
+                    "2. Make sure Bluetooth is turned on in the Trezor's settings.\n"
+                    "3. Keep it close to this PC.\n\n"
+                    "If this PC has never been paired with it, or you chose \"Forget all devices\" "
+                    "on the Trezor, put the Trezor into Bluetooth pairing mode now.\n\n"
+                    "This can take up to a minute.");
+    }
 
     ComPtr<IActivationFactory> factory;
     HRESULT hr = get_activation_factory(
@@ -914,22 +949,51 @@ public:
     std::string target = address;
     std::string last_error = "no attempt was made";
 
-    for (unsigned attempt = 1; attempt <= CONNECT_ATTEMPTS; ++attempt) {
+    // Pin the connection to one device before the first attempt, so every retry
+    // re-acquires that device rather than whichever Trezor is nearest.
+    note_target(address);
+
+    // Dropping the Windows bond is destructive and unrecoverable without the
+    // user putting the device back into pairing mode, so it is not something
+    // the first failure is allowed to do - see may_forget_bond().
+    m_attempt = 0;
+    m_bond_dropped = false;
+
+    // A dropped bond costs the attempt it happened on, so hand that one back
+    // rather than spending the last try on discovering the bond was stale.
+    unsigned attempts = CONNECT_ATTEMPTS;
+    for (unsigned attempt = 1; attempt <= attempts; ++attempt) {
+      m_attempt = attempt;
+      const bool was_dropped = m_bond_dropped;
       disconnect_locked();
       try {
         connect_locked(target);
         m_connected = true;
         MINFO("BLE: connected to " << target << ", packet size " << m_packet_size);
+        report_status("Bluetooth connected to your Trezor.");
         return;
       } catch (const std::exception &e) {
         last_error = e.what();
-        MWARNING("BLE: connect attempt " << attempt << " of " << CONNECT_ATTEMPTS
+        report_status("Could not connect to your Trezor (attempt " + std::to_string(attempt) +
+                      " of " + std::to_string(attempts) + ").\n\n" +
+                      (m_bond_dropped
+                           ? std::string("Put the Trezor into Bluetooth pairing mode and keep it unlocked.")
+                           : std::string("Keep the Trezor on, unlocked and close to this PC. Retrying...")));
+        MWARNING("BLE: connect attempt " << attempt << " of " << attempts
                                          << " failed: " << last_error);
       }
 
-      if (attempt == CONNECT_ATTEMPTS) break;
+      if (m_bond_dropped && !was_dropped && attempts < CONNECT_ATTEMPTS + 1) {
+        ++attempts;
+      }
 
-      // Look for the device again; its address has very likely changed.
+      if (attempt == attempts) break;
+
+      // Look for the device again; its address has very likely changed. Say so:
+      // this scan can take most of a minute, and silence reads as a hang.
+      MINFO("BLE: looking for the Trezor again before attempt " << (attempt + 1)
+            << (m_bond_dropped ? " - put it into Bluetooth pairing mode if it is not already"
+                               : ""));
       const std::string fresh = rescan_for_trezor();
       if (!fresh.empty() && fresh != target) {
         MDEBUG("BLE: device moved to " << fresh << ", retrying there");
@@ -938,17 +1002,22 @@ public:
         MDEBUG("BLE: device still at " << fresh << ", retrying");
       } else {
         MDEBUG("BLE: device is not advertising; is it awake and in pairing mode?");
+        report_status("Your Trezor cannot be seen over Bluetooth.\n\n"
+                      "- Wake and unlock it.\n"
+                      "- Check that Bluetooth is on in its settings.\n"
+                      "- If it was just told to forget its devices, put it into Bluetooth pairing mode.");
       }
     }
 
     disconnect_locked();
     throw exc::DeviceAcquireException("BLE: could not connect to the Trezor after " +
-                                      std::to_string(CONNECT_ATTEMPTS) +
+                                      std::to_string(attempts) +
                                       " attempts. Last error: " + last_error);
   }
 
   /** One connection attempt. Caller must hold m_mutex. */
   void connect_locked(const std::string &address) {
+    m_link_seen = false;
     uint64_t addr = 0;
     int addr_type = 2;
     CHECK_AND_ASSERT_THROW_MES(string_to_mac(address, addr, addr_type),
@@ -988,26 +1057,25 @@ public:
     // GattSession with MaintainConnection set, established up front rather than
     // after discovery.
     open_session();
+    wait_for_link();
 
     ComPtr<IBluetoothLEDevice3> device3;
     hr = m_device.as(kIidBluetoothLEDevice3, device3);
     CHECK_AND_ASSERT_THROW_MES(SUCCEEDED(hr) && device3,
                                "BLE: this Windows version is too old for GATT discovery");
 
-    // Uncached forces real over-the-air discovery rather than trusting anything
-    // Windows may have remembered; this is also what establishes the link.
-    ComPtr<wf::IAsyncOperation<wdg::GattDeviceServicesResult *>> svc_op;
-    hr = device3->GetGattServicesForUuidWithCacheModeAsync(
-        kTrezorService, wdb::BluetoothCacheMode_Uncached, svc_op.put());
-    CHECK_AND_ASSERT_THROW_MES(SUCCEEDED(hr) && SUCCEEDED(await_op(svc_op)),
-                               "BLE: service discovery failed; is the device awake and in range?");
-
     ComPtr<wdg::IGattDeviceServicesResult> svc_result;
-    hr = svc_op->GetResults(svc_result.put());
-    CHECK_AND_ASSERT_THROW_MES(SUCCEEDED(hr) && svc_result, "BLE: service discovery failed");
-
     wdg::GattCommunicationStatus status = wdg::GattCommunicationStatus_Unreachable;
-    svc_result->get_Status(&status);
+    for (unsigned probe = 1; probe <= DISCOVERY_PROBES; ++probe) {
+      status = discover_service(device3, svc_result);
+      if (status == wdg::GattCommunicationStatus_Success) break;
+      MDEBUG("BLE: service discovery " << probe << " of " << DISCOVERY_PROBES << " returned "
+                                       << describe_status(status));
+      if (probe != DISCOVERY_PROBES) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(DISCOVERY_RETRY_MS));
+      }
+    }
+
     if (status != wdg::GattCommunicationStatus_Success) {
       // A Trezor generates a fresh identity every time it is put into Bluetooth
       // pairing mode - the advertised name suffix changes with it. Windows,
@@ -1018,17 +1086,48 @@ public:
       // The Trezor's own client never unpairs, but it targets platforms where
       // the system resolves this itself. On Windows the dead bond has to be
       // removed explicitly or every subsequent attempt fails the same way. The
-      // retry above then pairs afresh.
-      if (forget_stale_bond()) {
+      // retry in connect() then pairs afresh.
+      //
+      // Unpairing is only a remedy when the bond really is dead, and it is not
+      // one that can be taken back: an unbonded Trezor will only bond again
+      // while it is in Bluetooth pairing mode, which it is not during an
+      // ordinary reconnect. A link that is merely slow to come up looks exactly
+      // like a stale bond from here, so this waits until a couple of whole
+      // attempts have failed before spending the bond on the theory.
+      // There is one case that is conclusive on the first attempt: Windows
+      // holds a bond, the radio link demonstrably came up, and yet every
+      // discovery probe over several seconds was refused. A slow link never
+      // gets as far as Connected; a link that connects and then refuses
+      // everything is failing encryption, because the device no longer has
+      // the keys Windows is offering - it was told to forget this host, or
+      // re-entered pairing mode. Waiting out two more attempts (each with a
+      // long rescan) before acting just looks like a hang to the user.
+      const bool encryption_rejected = m_link_seen && is_bonded();
+      if (encryption_rejected) {
+        MWARNING("BLE: the link came up but the device refused every request; "
+                 "treating the saved Windows pairing as stale");
+      }
+      if ((encryption_rejected || may_forget_bond()) && !m_bond_dropped &&
+          forget_stale_bond()) {
+        m_bond_dropped = true;
         CHECK_AND_ASSERT_THROW_MES(false,
                                    "BLE: the saved Bluetooth pairing no longer matches the "
                                    "device, which happens whenever it re-enters pairing "
                                    "mode. It has been removed; pairing again");
       }
-      CHECK_AND_ASSERT_THROW_MES(false, "BLE: could not read services from the device ("
-                                            << describe_status(status)
-                                            << "). Make sure the device is awake and in "
-                                               "Bluetooth pairing mode.");
+      // What the user has to do about it depends on whether Windows still has a
+      // bond. With one, the device is simply not answering. Without one - the
+      // usual state after clearing pairings - it will not answer until it is put
+      // back into Bluetooth pairing mode, and saying "make sure it is awake"
+      // sends them looking in the wrong place.
+      CHECK_AND_ASSERT_THROW_MES(
+          false, "BLE: could not read services from the device ("
+                     << describe_status(status) << "). "
+                     << (is_bonded()
+                             ? "Make sure it is awake, in range, and has Bluetooth enabled."
+                             : "Windows has no pairing for this device, so it has to be "
+                               "put into Bluetooth pairing mode before it will accept a "
+                               "connection."));
     }
 
     ComPtr<wfc::IVectorView<wdg::GattDeviceService *>> services;
@@ -1057,9 +1156,29 @@ public:
     disconnect_locked();
   }
 
+  /**
+   * Whether the link is up right now, not merely whether we once brought it up.
+   *
+   * A Trezor left alone drops the Bluetooth connection by itself, and it does so
+   * silently: no GATT call fails until one is attempted, and nothing tells us it
+   * happened. Reporting the stored flag meant the transport went on believing it
+   * was connected long after the device had gone, so every later operation
+   * failed against a link that was not there and nothing ever tried to bring it
+   * back. The connection status is a local property of the device object, so
+   * asking costs nothing over the radio.
+   */
   bool is_connected() const override {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_connected;
+    if (!m_connected) return false;
+    if (!m_device) return false;
+
+    wdb::BluetoothConnectionStatus status = wdb::BluetoothConnectionStatus_Disconnected;
+    if (FAILED(m_device->get_ConnectionStatus(&status))) {
+      // Cannot tell; assume the link is fine rather than tearing down a working
+      // connection on the strength of a failed property read.
+      return true;
+    }
+    return status == wdb::BluetoothConnectionStatus_Connected;
   }
 
   void write_packet(const uint8_t *data, size_t len) override {
@@ -1172,6 +1291,84 @@ private:
   static bool s_cache_valid;
   static unsigned s_empty_streak;
 
+  // Discovery straight after the session is opened can come back Unreachable
+  // simply because the link is not up yet, so one result is never conclusive.
+  static constexpr unsigned DISCOVERY_PROBES = 3;
+  static constexpr unsigned DISCOVERY_RETRY_MS = 700;
+  // How long to wait for the link the GattSession asked for.
+  static constexpr unsigned LINK_TIMEOUT_MS = 4000;
+  static constexpr unsigned LINK_POLL_MS = 100;
+  // Failing this many whole attempts is what distinguishes a dead bond from a
+  // link that is slow to come up.
+  static constexpr unsigned ATTEMPTS_BEFORE_UNPAIR = 3;
+
+  /**
+   * Whether a failure at this point may be blamed on a stale bond.
+   *
+   * Unpairing cannot be undone without the user putting the device back into
+   * Bluetooth pairing mode, so the cost of guessing wrong is a device that
+   * cannot be reached at all until they do. Guessing wrong used to be routine:
+   * a single Unreachable on the first attempt - the ordinary result of running
+   * discovery before the link has come up - was enough to destroy a perfectly
+   * good bond, after which every later connection failed for real.
+   */
+  bool may_forget_bond() const {
+    return !m_bond_dropped && m_attempt >= ATTEMPTS_BEFORE_UNPAIR;
+  }
+
+  /**
+   * Wait for the link the GattSession asked for to actually come up.
+   *
+   * FromDeviceIdAsync returns as soon as Windows has a session object; bringing
+   * the radio link up happens afterwards and takes a moment. Discovery issued
+   * before then answers Unreachable even though nothing is wrong.
+   *
+   * A device that never connects at all is not worth waiting on for long, so
+   * this gives up quietly and lets discovery report the real failure.
+   */
+  void wait_for_link() {
+    if (!m_device) return;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(LINK_TIMEOUT_MS);
+    while (std::chrono::steady_clock::now() < deadline) {
+      wdb::BluetoothConnectionStatus status = wdb::BluetoothConnectionStatus_Disconnected;
+      if (SUCCEEDED(m_device->get_ConnectionStatus(&status)) &&
+          status == wdb::BluetoothConnectionStatus_Connected) {
+        MDEBUG("BLE: link is up");
+        m_link_seen = true;
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(LINK_POLL_MS));
+    }
+    MDEBUG("BLE: the link has not come up yet; attempting discovery anyway");
+  }
+
+  /** One uncached service discovery round. */
+  wdg::GattCommunicationStatus discover_service(
+      const ComPtr<IBluetoothLEDevice3> &device3,
+      ComPtr<wdg::IGattDeviceServicesResult> &out) {
+    out.reset();
+
+    // Uncached forces real over-the-air discovery rather than trusting anything
+    // Windows may have remembered; this is also what establishes the link.
+    ComPtr<wf::IAsyncOperation<wdg::GattDeviceServicesResult *>> op;
+    if (FAILED(device3->GetGattServicesForUuidWithCacheModeAsync(
+            kTrezorService, wdb::BluetoothCacheMode_Uncached, op.put())) ||
+        FAILED(await_op(op))) {
+      return wdg::GattCommunicationStatus_Unreachable;
+    }
+
+    ComPtr<wdg::IGattDeviceServicesResult> result;
+    if (FAILED(op->GetResults(result.put())) || !result) {
+      return wdg::GattCommunicationStatus_Unreachable;
+    }
+
+    wdg::GattCommunicationStatus status = wdg::GattCommunicationStatus_Unreachable;
+    result->get_Status(&status);
+    if (status == wdg::GattCommunicationStatus_Success) out = result;
+    return status;
+  }
+
   static const char *describe_status(wdg::GattCommunicationStatus status) {
     switch (status) {
       case wdg::GattCommunicationStatus_Success: return "success";
@@ -1256,11 +1453,59 @@ private:
     }
     try {
       const auto devices = enumerate();
-      if (!devices.empty()) return devices.front().address;
+      if (devices.empty()) return {};
+
+      // Which device this is matters once the user owns more than one. Taking
+      // whichever answered first would move the connection to a different
+      // Trezor mid-connect, and the resulting failure is thoroughly
+      // misleading: the pairing credential is matched per device, so the
+      // handshake reports the device as unpaired and the user is asked to pair
+      // a Trezor they never meant to use.
+      //
+      // The address cannot be used to tell them apart - it is a resolvable
+      // private address and rotates, which is the whole reason this rescan
+      // exists - so the advertised name is what identifies the device.
+      if (!m_target_name.empty()) {
+        for (const auto &d : devices) {
+          if (d.name == m_target_name) return d.address;
+        }
+        if (devices.size() > 1) {
+          MWARNING("BLE: " << devices.size() << " Trezors are in range and none of them is '"
+                           << m_target_name << "'; refusing to guess which one was meant");
+          return {};
+        }
+        MDEBUG("BLE: '" << m_target_name << "' is not advertising; the one device in range is '"
+                        << devices.front().name << "'");
+        return devices.front().address;
+      }
+
+      if (devices.size() > 1) {
+        MWARNING("BLE: " << devices.size()
+                         << " Trezors are in range and none was named when connecting; "
+                            "using the first that answered");
+      }
+      return devices.front().address;
     } catch (const std::exception &e) {
       MDEBUG("BLE: rescan failed: " << e.what());
     }
     return {};
+  }
+
+  /**
+   * Remember which device this connection is for.
+   *
+   * Resolved from the scan result the caller's address came from, so that a
+   * rescan can re-acquire the same device rather than the nearest one.
+   */
+  void note_target(const std::string &address) {
+    m_target_name.clear();
+    std::lock_guard<std::mutex> lock(s_cache_mutex);
+    for (const auto &d : s_cache) {
+      if (d.address == address) {
+        m_target_name = d.name;
+        return;
+      }
+    }
   }
 
   /**
@@ -1309,6 +1554,15 @@ private:
    * Returns true when a bond was actually dropped, so the caller can tell a
    * recoverable stale-pairing failure from the device simply being out of range.
    */
+  /** Whether Windows currently holds a bond for the connected device. */
+  bool is_bonded() {
+    ComPtr<IDeviceInformationPairing> pairing;
+    if (!get_pairing(pairing)) return false;
+    boolean is_paired = false;
+    pairing->get_IsPaired(&is_paired);
+    return is_paired;
+  }
+
   bool forget_stale_bond() {
     ComPtr<IDeviceInformationPairing> pairing;
     if (!get_pairing(pairing)) return false;
@@ -1326,6 +1580,10 @@ private:
       return false;
     }
     MINFO("BLE: removed a stale Bluetooth pairing so the device can be paired again");
+    report_status("Your Trezor no longer recognises this PC (it was probably told to forget its "
+                  "devices), so Feather removed the old Windows pairing.\n\n"
+                  "Put the Trezor into Bluetooth pairing mode now. Feather will pair again "
+                  "automatically.");
     return true;
   }
 
@@ -1367,6 +1625,10 @@ private:
     }
 
     MINFO("BLE: pairing - confirm the code shown on the Trezor");
+    report_status("Bluetooth pairing - step 1 of 2\n\n"
+                  "Windows is pairing with your Trezor. A 6-digit code will appear on the "
+                  "Trezor - confirm it there.\n\n"
+                  "Nothing appearing? Put the Trezor into Bluetooth pairing mode and keep it unlocked.");
 
     // Offer every ceremony the device might pick; Windows selects one both ends
     // support. Encryption is the point of the exercise, so require it.
@@ -1401,6 +1663,9 @@ private:
                                             << pairing_status_name(status) << ")" << hint);
     }
     MINFO("BLE: bonded");
+    report_status("Bluetooth pairing done.\n\n"
+                  "If the Trezor is showing a \"paired\", \"done\" or \"continue\" screen, "
+                  "tap through to its home screen. Feather will continue automatically.");
   }
 
   /**
@@ -1542,6 +1807,19 @@ private:
   mutable std::mutex m_mutex;
   bool m_connected = false;
   size_t m_packet_size = BLE_PACKET_SIZE;
+
+  // Which connect() attempt is in flight, and whether one of them has already
+  // spent the Windows bond. Both are only touched under m_mutex, which
+  // connect() holds for the whole run of attempts.
+  unsigned m_attempt = 0;
+  bool m_bond_dropped = false;
+  // Set once wait_for_link() has seen the radio link come up in this attempt.
+  bool m_link_seen = false;
+
+  // Advertised name of the device this connection is for; empty when the
+  // address did not come from a scan we ran. Identifies the device across the
+  // address rotations that a rescan exists to cope with.
+  std::string m_target_name;
 
   ComPtr<wdb::IBluetoothLEDevice> m_device;
   ComPtr<wdg::IGattDeviceService> m_service;
