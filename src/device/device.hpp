@@ -89,6 +89,8 @@ namespace hw {
          */
         virtual boost::optional<epee::wipeable_string> on_pairing_code_request() { return boost::none; }
         virtual void on_progress(const device_progress& event) {}
+        /** A user-facing description of what the device is doing or waiting for. */
+        virtual void on_status(const std::string &message) {}
         virtual ~i_device_callback() = default;
     };
 

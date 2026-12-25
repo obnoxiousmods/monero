@@ -907,6 +907,26 @@ namespace trezor{
     }
   }
 
+  bool WebUsbTransport::alive() const {
+    if (!m_usb_device || !m_usb_device_handle){
+      return false;
+    }
+
+    // An unplugged device leaves the handle non-null, so holding one proves
+    // nothing. libusb reports NO_DEVICE for any request aimed at a device that
+    // has gone, and asking for the configuration is the cheapest such request -
+    // this runs once per exchange, not once per packet.
+    int config = 0;
+    const int r = libusb_get_configuration(m_usb_device_handle, &config);
+    if (r == LIBUSB_ERROR_NO_DEVICE || r == LIBUSB_ERROR_NOT_FOUND){
+      MDEBUG("USB: the device is no longer attached");
+      return false;
+    }
+    // Any other error is about this particular request rather than the device's
+    // presence; do not tear a working connection down over it.
+    return true;
+  }
+
   void WebUsbTransport::enumerate(t_transport_vect & res) {
     int r;
     libusb_device **devs;

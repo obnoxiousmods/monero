@@ -127,6 +127,10 @@ namespace trezor {
       bool m_always_use_empty_passphrase;
       bool m_seen_passphrase_entry_message;
 
+      // Guards ensure_connected_unsafe() against re-entering itself: restoring
+      // the link re-initialises device state, which is itself an exchange.
+      bool m_reconnecting = false;
+
 #ifdef WITH_TREZOR_DEBUGGING
       std::shared_ptr<trezor_debug_callback> m_debug_callback;
       bool m_debug;
@@ -144,6 +148,16 @@ namespace trezor {
       void test_ping();
       virtual void device_state_initialize_unsafe();
       void ensure_derivation_path() noexcept;
+
+      /**
+       * Re-establish the link if it has gone away since the last exchange.
+       *
+       * Sits in front of every exchange rather than in any one transport, so
+       * that a Bluetooth device dropped after an idle period and a USB device
+       * unplugged and plugged back in recover the same way. Does nothing when
+       * the link is healthy, which is the overwhelmingly common case.
+       */
+      void ensure_connected_unsafe();
 
       // Communication methods
 

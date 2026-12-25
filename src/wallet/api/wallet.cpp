@@ -337,6 +337,13 @@ struct Wallet2CallbackImpl : public tools::i_wallet2_callback
       return boost::none;
     }
 
+    virtual void on_device_status(const std::string &message) override
+    {
+      if (m_listener) {
+        m_listener->onDeviceStatus(message);
+      }
+    }
+
     virtual void on_device_progress(const hw::device_progress & event)
     {
       if (m_listener) {

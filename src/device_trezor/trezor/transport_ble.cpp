@@ -27,6 +27,7 @@
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "transport_ble.hpp"
+#include "status.hpp"
 #include "protocol_thp.hpp"
 #include "exceptions.hpp"
 #include "misc_log_ex.h"
@@ -174,6 +175,49 @@ void BleTransport::require_connected() const {
                              "BLE: device is not connected");
 }
 
+/**
+ * Bring the link back if it has gone away since the last message.
+ *
+ * A Trezor that has been sitting idle drops the Bluetooth connection on its
+ * own, and once it has stopped advertising Windows will not restore it either.
+ * Nothing above this layer knows what a link is - the wallet asks the device a
+ * question and expects an answer - so recovery has to happen here.
+ *
+ * This runs between messages rather than inside one. Reconnecting part-way
+ * through an exchange would leave the device holding half a request, whereas at
+ * a message boundary there is nothing in flight and the retry is clean.
+ *
+ * The channel goes down with the link: its keys and sequence state live in the
+ * device's memory for the connection that carried them, so a new handshake is
+ * required rather than an optional refresh. That handshake is silent, because
+ * the pairing credential is stored and the passphrase is cached for the
+ * lifetime of the transport - the user sees a pause, not a prompt.
+ */
+void BleTransport::ensure_link() {
+  if (!m_backend || m_backend->is_connected()) return;
+
+  MWARNING("BLE: the link has dropped, most likely an idle timeout; reconnecting");
+  report_status("The Bluetooth connection to your Trezor dropped. Reconnecting...\n\n"
+                "Make sure the Trezor is on, unlocked and near this PC.");
+
+  // connect() retries and rescans on its own, which matters here: the device's
+  // advertised address will have rotated while it was away.
+  m_backend->connect(m_address);
+
+  auto thp_proto = std::dynamic_pointer_cast<ProtocolThp>(m_proto);
+  if (thp_proto) {
+    thp_proto->set_pairing_ui(m_pairing_ui);
+  }
+
+  // Discard the channel that went down with the link before asking for a new
+  // one; session_begin() keeps whatever it already has and would otherwise
+  // decide there was nothing to do.
+  m_proto->session_end(*this);
+  m_proto->session_begin(*this);
+
+  MINFO("BLE: reconnected and the protocol channel is back");
+}
+
 size_t BleTransport::packet_size() const {
   if (m_backend) {
     const size_t negotiated = m_backend->negotiated_packet_size();
@@ -197,7 +241,18 @@ size_t BleTransport::read_chunk(void *buff, size_t size) {
       CHECK_AND_ASSERT_THROW_MES(n == size, "BLE: short packet received");
       return n;
     }
+    // A silent minute means either that the device is still waiting on the user,
+    // which is worth waiting out, or that the link has gone, which is not: no
+    // answer is ever coming and waiting for it hangs the caller indefinitely.
+    // Only the second is grounds for giving up, so distinguish them rather than
+    // looping unconditionally. The next operation reconnects.
+    CHECK_AND_ASSERT_THROW_MES(m_backend->is_connected(),
+                               "BLE: the connection to the Trezor dropped while waiting "
+                               "for it to answer");
     MDEBUG("BLE: still waiting for a packet from the device");
+    report_status("Still waiting for your Trezor.\n\n"
+                  "Check its screen - it may be asking you to confirm something or to enter a "
+                  "passphrase. Unlock it if it has locked.");
   }
 }
 
@@ -210,6 +265,9 @@ size_t BleTransport::read_chunk_timeout(void *buff, size_t size, unsigned timeou
 }
 
 void BleTransport::write(const google::protobuf::Message &req) {
+  // Every exchange starts with a write, so this is the one place that sees each
+  // message boundary and is the natural point to notice a link that has gone.
+  ensure_link();
   m_proto->write(*this, req);
 }
 

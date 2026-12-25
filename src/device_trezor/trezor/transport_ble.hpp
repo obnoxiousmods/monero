@@ -177,11 +177,13 @@ public:
   bool protocol_has_own_sessions() const override {
     return m_proto && m_proto->has_own_sessions();
   };
+  bool alive() const override { return m_backend && m_backend->is_connected(); };
 
   std::ostream &dump(std::ostream &o) const override;
 
 private:
   void require_connected() const;
+  void ensure_link();
 
   std::string m_address;
   std::string m_name;

@@ -28,6 +28,7 @@
 //
 
 #include "device_trezor_base.hpp"
+#include "trezor/status.hpp"
 #include "memwipe.h"
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -56,6 +57,7 @@ namespace trezor {
     }
 
     device_trezor_base::~device_trezor_base() {
+      hw::trezor::set_status_sink(nullptr);
       try {
         disconnect();
         release();
@@ -114,6 +116,12 @@ namespace trezor {
     bool device_trezor_base::connect() {
       disconnect();
 
+      // Route progress from the transports to whoever is waiting on this
+      // device, so the user always sees what is happening and what to do.
+      hw::trezor::set_status_sink([this](const std::string &message) {
+        if (m_callback) m_callback->on_status(message);
+      });
+
       // Enumerate all available devices
       TREZOR_AUTO_LOCK_DEVICE();
 //      try {
@@ -144,7 +152,35 @@ namespace trezor {
           }
         }
 
+        // A wallet records the transport it was created on - "ble:" for one
+        // paired over Bluetooth - and insisting on it strands the wallet
+        // whenever that transport is unavailable. The same Trezor plugged into
+        // USB gets enumerated, listed, and then refused, which reads as the
+        // device not being found at all.
+        //
+        // That pin is the wrong thing to enforce. An account belongs to the
+        // device, not to the wire it is reached over: the THP pairing
+        // credential is keyed by the device's static public key and is reused
+        // across transports, so the same Trezor on USB opens the same wallet as
+        // it does on Bluetooth.
+        //
+        // Only when exactly one device was found, so this can never quietly
+        // choose between devices on behalf of someone who owns several.
+        if (!m_transport && !this->name.empty() && trans.size() == 1) {
+          MWARNING("No Trezor is available on \"" << this->name << "\", but exactly one was "
+                   << "found on another transport (" << trans[0]->get_path()
+                   << "); using it, as the wallet belongs to the device rather than to the "
+                   << "transport");
+          m_transport = trans[0];
+        }
+
         if (!m_transport) {
+          hw::trezor::report_status(
+              "Could not find your Trezor.\n\n"
+              "- Turn it on and unlock it.\n"
+              "- For Bluetooth: make sure Bluetooth is on in the Trezor's settings and keep it near this PC.\n"
+              "- If this PC has never been paired with it, or you chose \"Forget all devices\" on the Trezor, "
+              "put the Trezor into Bluetooth pairing mode first.");
           MERROR("No matching Trezor device found. Device specifier: \"" + this->name + "\"");
           return false;
         }
@@ -314,7 +350,14 @@ namespace trezor {
           this->get_transport()->write(*msg);
       }
       catch (const exc::CommunicationException &e) {
+          // Report it, but do not swallow it: call_raw() would go on to
+          // read_raw() a reply to a request the device never received. Under
+          // THP a lost channel (the device locking mid-exchange is the common
+          // way) surfaces here, and swallowing turned that into a confusing
+          // "channel is not open" from the following read instead of the real
+          // cause.
           TREZOR_CALLBACK(on_error, e.what());
+          throw;
       }
     }
 
@@ -327,7 +370,48 @@ namespace trezor {
       return GenericMessage(msg_resp_type, msg_resp);
     }
 
+    void device_trezor_base::ensure_connected_unsafe() {
+      if (m_reconnecting) {
+        // Reached from the re-initialisation below. The link is being restored
+        // already; recursing would restart the whole thing.
+        return;
+      }
+      if (m_transport && m_transport->alive()) {
+        return;
+      }
+
+      MWARNING("The connection to the Trezor is gone; re-establishing it");
+
+      m_reconnecting = true;
+      const auto leave = epee::misc_utils::create_scope_leave_handler([&]() {
+        m_reconnecting = false;
+      });
+
+      // connect() disconnects first, so a half-dead transport is disposed of
+      // rather than reused. It re-enumerates, which is what finds the device at
+      // whatever address or USB path it now occupies.
+      if (!connect()) {
+        throw exc::NotConnectedException();
+      }
+
+      // The device keeps no state for a link that has gone: a THP channel and
+      // its session both die with the connection, and the legacy protocol's
+      // session goes with it too. Re-deriving that here is what makes the
+      // recovery invisible to callers - the pairing credential is stored, so no
+      // interaction is needed.
+      device_state_initialize_unsafe();
+
+      MINFO("The Trezor is connected again");
+    }
+
     GenericMessage device_trezor_base::call_raw(const google::protobuf::Message * msg) {
+      // Checked before anything is written, so recovery never happens with a
+      // request half-sent. A link that dies mid-exchange still fails the
+      // exchange - the device cannot resume work it has forgotten, and quietly
+      // replaying a signing step onto a fresh session would be far worse than
+      // an error - but the next operation reconnects instead of failing too.
+      ensure_connected_unsafe();
+
       write_raw(msg);
       return read_raw();
     }
